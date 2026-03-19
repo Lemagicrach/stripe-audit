@@ -82,7 +82,7 @@ async function sendMail(opts) {
 const MRR_MAP = { 1: 7000, 2: 30000, 3: 90000, 4: 180000 };
 const MULT_MAP = { low: 0.012, medium: 0.026, high: 0.05 };
 
-const STRIPE_CHECKOUT_URL = 'https://buy.stripe.com/bJe6oJgsH56d93w2unbbG00';
+const STRIPE_CHECKOUT_URL = 'https://buy.stripe.com/bJe6oJgsH56d93w2unbbG00?locale=en';
 
 function getEstimate(mrrBand, riskLabel) {
   const base = MRR_MAP[mrrBand] || 7000;
@@ -235,6 +235,29 @@ function onboardingEmail() {
 </body></html>`;
 }
 
+// ── Rate limiter ──────────────────────────────────────────────────────────────
+
+const RATE_WINDOW  = 15 * 60 * 1000; // 15 minutes
+const RATE_MAX     = 5;               // 5 submissions per window per IP
+const _rateStore   = new Map();
+
+function rateLimit(req, res, next) {
+  const ip  = req.ip || req.socket?.remoteAddress || 'unknown';
+  const now = Date.now();
+  let   rec = _rateStore.get(ip);
+
+  if (!rec || now > rec.resetAt) {
+    rec = { count: 0, resetAt: now + RATE_WINDOW };
+  }
+  rec.count++;
+  _rateStore.set(ip, rec);
+
+  if (rec.count > RATE_MAX) {
+    return res.status(429).json({ error: 'Too many requests — try again in 15 minutes.' });
+  }
+  next();
+}
+
 // ── Express app ───────────────────────────────────────────────────────────────
 
 const app = express();
@@ -325,11 +348,14 @@ app.use(express.static(path.join(__dirname)));
 
 // ── POST /api/assessment ──────────────────────────────────────────────────────
 
-app.post('/api/assessment', async (req, res) => {
+const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,253}\.[^\s@]{2,}$/;
+
+app.post('/api/assessment', rateLimit, async (req, res) => {
   const { email, mrr, dunning, pricing, churn, expansion, trial, alerts } = req.body;
 
   // Validate
-  if (!email || !String(email).includes('@')) {
+  const emailStr = String(email || '').trim().slice(0, 254);
+  if (!EMAIL_RE.test(emailStr)) {
     return res.status(400).json({ error: 'Valid email required' });
   }
   const mrrBand = Number(mrr);
@@ -353,7 +379,7 @@ app.post('/api/assessment', async (req, res) => {
         (email, mrr_band, score_dunning, score_pricing, score_churn, score_expansion, score_trial, score_alerts, risk_score, risk_label)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      email, mrrBand,
+      emailStr, mrrBand,
       scores.dunning, scores.pricing, scores.churn,
       scores.expansion, scores.trial, scores.alerts,
       riskScore, riskLabel,
@@ -367,17 +393,17 @@ app.post('/api/assessment', async (req, res) => {
 
   // Emails are fire-and-forget — don't block or fail the response if they error
   sendMail({
-    to:      email,
+    to:      emailStr,
     subject: 'Your Stripe Leak Score — RevPilot',
-    html:    assessmentEmail({ email, risk_label: riskLabel, risk_score: riskScore, mrr_band: mrrBand, recommendations }),
+    html:    assessmentEmail({ email: emailStr, risk_label: riskLabel, risk_score: riskScore, mrr_band: mrrBand, recommendations }),
   });
 
   sendMail({
     to:      process.env.ADMIN_EMAIL,
-    subject: `New lead: ${email} — ${riskLabel} risk (${riskScore}/18)`,
+    subject: `New lead: ${emailStr} — ${riskLabel} risk (${riskScore}/18)`,
     text:    [
       'New assessment submitted.',
-      `Email:      ${email}`,
+      `Email:      ${emailStr}`,
       `MRR band:   ${mrrBand} (${MRR_MAP[mrrBand] ? '$' + MRR_MAP[mrrBand].toLocaleString() : '?'}/mo)`,
       `Risk:       ${riskLabel} (${riskScore}/18)`,
       `Scores:     ${JSON.stringify(scores)}`,
@@ -399,6 +425,20 @@ app.get('/api/admin/leads', (req, res) => {
 
   const leads = db.prepare('SELECT * FROM leads ORDER BY created_at DESC').all();
   res.json({ count: leads.length, leads });
+});
+
+// ── GET /api/admin/payments ───────────────────────────────────────────────────
+
+app.get('/api/admin/payments', (req, res) => {
+  const auth     = req.headers['authorization'];
+  const expected = `Bearer ${process.env.ADMIN_TOKEN}`;
+
+  if (!process.env.ADMIN_TOKEN || auth !== expected) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  const payments = db.prepare('SELECT * FROM payments ORDER BY created_at DESC').all();
+  res.json({ count: payments.length, payments });
 });
 
 // ── Start ─────────────────────────────────────────────────────────────────────
