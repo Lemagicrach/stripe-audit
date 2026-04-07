@@ -8,6 +8,13 @@ const nodemailer = require('nodemailer');
 const Stripe     = require('stripe');
 
 const { DatabaseSync } = require('node:sqlite');
+const {
+  MRR_MAP,
+  getEstimate,
+  fmtCurrency,
+  getTopRecommendations,
+  REC_MAP,
+} = require('./lib/scoring');
 
 const PORT = process.env.PORT || 3000;
 
@@ -17,7 +24,8 @@ const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || 'sk_test_placeholder'
 
 // ── Database ──────────────────────────────────────────────────────────────────
 
-const db = new DatabaseSync(path.join(__dirname, 'data', 'revpilot.db'));
+const dbPath = process.env.DB_PATH || path.join(__dirname, 'data', 'revpilot.db');
+const db = new DatabaseSync(dbPath);
 db.exec('PRAGMA journal_mode = WAL');
 db.exec('PRAGMA foreign_keys = ON');
 
@@ -77,67 +85,7 @@ async function sendMail(opts) {
   }
 }
 
-// ── Scoring helpers ───────────────────────────────────────────────────────────
-
-const MRR_MAP = { 1: 7000, 2: 30000, 3: 90000, 4: 180000 };
-const MULT_MAP = { low: 0.012, medium: 0.026, high: 0.05 };
-
 const STRIPE_CHECKOUT_URL = 'https://buy.stripe.com/bJe6oJgsH56d93w2unbbG00?locale=en';
-
-function getEstimate(mrrBand, riskLabel) {
-  const base = MRR_MAP[mrrBand] || 7000;
-  const mult = MULT_MAP[riskLabel]  || 0.012;
-  const mid  = base * mult;
-  return {
-    low:  Math.round(mid * 0.7),
-    high: Math.round(mid * 1.3),
-  };
-}
-
-function fmtCurrency(n) {
-  return '$' + n.toLocaleString('en-US');
-}
-
-const REC_MAP = {
-  dunning:   [
-    'Keep tuning retry intervals and reminder sequences to recover failed renewals faster.',
-    'Tighten retry timing and customer notifications to reduce avoidable involuntary churn.',
-    'Build a full dunning flow: smart retries, reminder emails, and card update nudges.',
-  ],
-  pricing:   [
-    'Maintain your quarterly plan cleanup and watch for discount edge cases.',
-    'Consolidate legacy plans and remove exception-heavy pricing paths.',
-    'Run a plan architecture cleanup to eliminate revenue leakage from outdated pricing logic.',
-  ],
-  churn:     [
-    'Your cadence is strong — add deeper cohort diagnostics for early warning signals.',
-    'Create a monthly segmented churn review by plan, tenure, and acquisition channel.',
-    'Set up a formal churn review process and assign owner-level retention actions.',
-  ],
-  expansion: [
-    'Continue mapping expansion by plan and account behavior for better forecasting.',
-    'Track expansion by segment to identify where upsell motion is underperforming.',
-    'Instrument expansion metrics so upgrade opportunities are visible and repeatable.',
-  ],
-  trial:     [
-    'Use your segmented conversion data to optimize activation bottlenecks.',
-    'Break trial conversion down by source and product usage milestone.',
-    'Set up consistent trial-to-paid reporting to uncover hidden conversion drag.',
-  ],
-  alerts:    [
-    'Keep refining alert thresholds to catch billing anomalies earlier.',
-    'Expand alert coverage and add a weekly billing events review loop.',
-    'Set proactive alerts for failed invoices, refund spikes, and subscription anomalies.',
-  ],
-};
-
-function getTopRecommendations(scores) {
-  return Object.entries(scores)
-    .filter(([k]) => k in REC_MAP)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 3)
-    .map(([key, score]) => REC_MAP[key][score >= 3 ? 2 : score >= 2 ? 1 : 0]);
-}
 
 // ── Email templates ───────────────────────────────────────────────────────────
 
@@ -237,8 +185,8 @@ function onboardingEmail() {
 
 // ── Rate limiter ──────────────────────────────────────────────────────────────
 
-const RATE_WINDOW  = 15 * 60 * 1000; // 15 minutes
-const RATE_MAX     = 5;               // 5 submissions per window per IP
+const RATE_WINDOW  = 15 * 60 * 1000;                              // 15 minutes
+const RATE_MAX     = Number(process.env.RATE_LIMIT_MAX || 5);     // submissions per window per IP
 const _rateStore   = new Map();
 
 function rateLimit(req, res, next) {
@@ -443,9 +391,13 @@ app.get('/api/admin/payments', (req, res) => {
 
 // ── Start ─────────────────────────────────────────────────────────────────────
 
-app.listen(PORT, () => {
-  console.log(`RevPilot running on http://localhost:${PORT}`);
-  if (!process.env.SMTP_HOST)              console.warn('[mail]   SMTP_HOST not set — emails disabled');
-  if (!process.env.STRIPE_WEBHOOK_SECRET)  console.warn('[stripe] STRIPE_WEBHOOK_SECRET not set');
-  if (!process.env.ADMIN_TOKEN)            console.warn('[admin]  ADMIN_TOKEN not set — /api/admin/leads inaccessible');
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`RevPilot running on http://localhost:${PORT}`);
+    if (!process.env.SMTP_HOST)              console.warn('[mail]   SMTP_HOST not set — emails disabled');
+    if (!process.env.STRIPE_WEBHOOK_SECRET)  console.warn('[stripe] STRIPE_WEBHOOK_SECRET not set');
+    if (!process.env.ADMIN_TOKEN)            console.warn('[admin]  ADMIN_TOKEN not set — /api/admin/leads inaccessible');
+  });
+}
+
+module.exports = { app, db };
